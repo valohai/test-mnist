@@ -1,36 +1,66 @@
 # Original: https://github.com/tensorflow/tensorflow/blob/master/tensorflow/examples/tutorials/mnist
 # /mnist_with_summaries.py
 
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 import argparse
+import gzip
 import json
 import os
-import sys
-from shutil import copy2
 
 import numpy as np
-import tensorflow as tf
-from tensorflow.examples.tutorials.mnist import input_data
+import tensorflow.compat.v1 as tf
+
+tf.disable_v2_behavior()
 
 FLAGS = None
+
+
+def _read_idx(path):
+    with gzip.open(path, 'rb') as f:
+        data = f.read()
+    ndim = data[3]
+    shape = tuple(int.from_bytes(data[4 + i * 4:8 + i * 4], 'big') for i in range(ndim))
+    return np.frombuffer(data, dtype=np.uint8, offset=4 + ndim * 4).reshape(shape)
+
+
+class DataSet:
+    def __init__(self, images, labels):
+        self.images = images.reshape(images.shape[0], -1).astype(np.float32) / 255.0
+        self.labels = np.eye(10, dtype=np.float32)[labels]
+        self._rng = np.random.default_rng()
+        self._order = np.empty(0, dtype=np.int64)
+
+    def next_batch(self, batch_size):
+        if len(self._order) < batch_size:
+            self._order = np.concatenate([self._order, self._rng.permutation(len(self.images))])
+        idx, self._order = self._order[:batch_size], self._order[batch_size:]
+        return self.images[idx], self.labels[idx]
+
+
+def fake_data_set(n):
+    rng = np.random.default_rng()
+    return DataSet(
+        rng.integers(0, 256, size=(n, 28, 28), dtype=np.uint8),
+        rng.integers(0, 10, size=n),
+    )
 
 
 def train():
     # Import input data
     inputs_dir = os.getenv('VH_INPUTS_DIR', '/tmp/tensorflow/mnist/inputs')
-    data_set_files = [
-        os.path.join(inputs_dir, 'training-set-images/train-images-idx3-ubyte.gz'),
-        os.path.join(inputs_dir, 'training-set-labels/train-labels-idx1-ubyte.gz'),
-        os.path.join(inputs_dir, 'test-set-images/t10k-images-idx3-ubyte.gz'),
-        os.path.join(inputs_dir, 'test-set-labels/t10k-labels-idx1-ubyte.gz'),
-    ]
-    train_dir = os.getcwd()
-    for file in data_set_files:
-        copy2(file, train_dir)
-    mnist = input_data.read_data_sets(train_dir, one_hot=True, fake_data=FLAGS.fake_data)
+    if FLAGS.fake_data:
+        train_set, test_set = fake_data_set(1000), fake_data_set(1000)
+    else:
+        def load(name, filename):
+            return _read_idx(os.path.join(inputs_dir, name, filename))
+
+        train_set = DataSet(
+            load('training-set-images', 'train-images-idx3-ubyte.gz'),
+            load('training-set-labels', 'train-labels-idx1-ubyte.gz'),
+        )
+        test_set = DataSet(
+            load('test-set-images', 't10k-images-idx3-ubyte.gz'),
+            load('test-set-labels', 't10k-labels-idx1-ubyte.gz'),
+        )
 
     sess = tf.InteractiveSession()
 
@@ -101,12 +131,12 @@ def train():
     with tf.name_scope('dropout'):
         keep_prob = tf.placeholder(tf.float32)
         tf.summary.scalar('dropout_keep_probability', keep_prob)
-        dropped = tf.nn.dropout(hidden1, keep_prob)
+        dropped = tf.nn.dropout(hidden1, rate=1 - keep_prob)
 
     y = nn_layer(dropped, 500, 10, 'layer2', act=tf.identity)
 
     with tf.name_scope('cross_entropy'):
-        diff = tf.nn.softmax_cross_entropy_with_logits(y, y_)
+        diff = tf.nn.softmax_cross_entropy_with_logits(labels=y_, logits=y)
         with tf.name_scope('total'):
             cross_entropy = tf.reduce_mean(diff)
 
@@ -138,10 +168,10 @@ def train():
     def feed_dict(train):
         """Make a TensorFlow feed_dict: maps data onto Tensor placeholders."""
         if train or FLAGS.fake_data:
-            xs, ys = mnist.train.next_batch(100, fake_data=FLAGS.fake_data)
+            xs, ys = train_set.next_batch(100)
             k = FLAGS.dropout
         else:
-            xs, ys = mnist.test.images, mnist.test.labels
+            xs, ys = test_set.images, test_set.labels
             k = 1.0
         return {x: xs, y_: ys, keep_prob: k}
 
@@ -186,7 +216,7 @@ def train():
         np.savetxt(filename, bs.eval(), delimiter=",")
 
 
-def main(_):
+def main():
     if tf.gfile.Exists(FLAGS.log_dir):
         tf.gfile.DeleteRecursively(FLAGS.log_dir)
     tf.gfile.MakeDirs(FLAGS.log_dir)
@@ -205,5 +235,5 @@ if __name__ == '__main__':
                         help='If true, uses fake data for unit testing')
     parser.add_argument('--log_dir', type=str, default='/tmp/tensorflow/mnist/logs/mnist_with_summaries',
                         help='Summaries log directory')
-    FLAGS, unparsed = parser.parse_known_args()
-    tf.app.run(main=main, argv=[sys.argv[0]] + unparsed)
+    FLAGS = parser.parse_args()
+    main()
